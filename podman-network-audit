@@ -54,13 +54,14 @@ if [ "$SHOW_SUMMARY" = false ]; then
     printf "${GRAY}%s${NC}\n" "--------------------------------------------------------------------------------"
 fi
 
-# ── Build container list command ──────────────────────────────
-if [ -n "$TARGET_CONTAINER" ] && [ "$SHOW_SUMMARY" = false ]; then
-    # Correct quoting: the whole filter value must be one argument
-    PS_CMD=(podman ps --filter "name=^${TARGET_CONTAINER}$" --format '{{.ID}} {{.Names}}')
-else
-    PS_CMD=(podman ps --format '{{.ID}} {{.Names}}')
-fi
+# ── Function to get container list (sorted later) ─────────────
+get_container_list() {
+    if [ -n "$TARGET_CONTAINER" ] && [ "$SHOW_SUMMARY" = false ]; then
+        podman ps --filter "name=^${TARGET_CONTAINER}$" --format '{{.ID}} {{.Names}}'
+    else
+        podman ps --format '{{.ID}} {{.Names}}'
+    fi
+}
 
 # ── Main loop ─────────────────────────────────────────────────
 while read -r cid name; do
@@ -116,7 +117,6 @@ while read -r cid name; do
         esac
 
         # Try to find a matching host port mapping
-        # Anchor to prevent partial port matches (e.g., 80 vs 8080)
         mapped_port=$(echo " $mappings" | grep -oE " $port/tcp:[0-9]+" | cut -d: -f2 | head -n1)
 
         label="$(decode_ip "$ip_hex"):$port"
@@ -138,14 +138,13 @@ while read -r cid name; do
     # ── Print row (if not summary‑only) ──────────────────────
     if [ "$SHOW_SUMMARY" = false ]; then
         header=$(printf "${color}[${status}]${NC} %-22s %-12s " "$name" "$net_mode")
-        # The port string is plain text; fold and indent continuation lines
         echo "$port_string" | fold -s -w 42 | awk -v h="$header" '
             NR==1 { print h $0 }
             NR>1  { print "                                      " $0 }
         '
     fi
 
-done < <("${PS_CMD[@]}")
+done < <(get_container_list | sort -k2)
 
 # ── Summary (always shown if at least one container is running) ──
 if [ "$total_running" -gt 0 ]; then
