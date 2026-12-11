@@ -6,20 +6,30 @@
 #
 # The script reads /proc/<pid>/net/{tcp,tcp6,udp,udp6} for each container's
 # main process, so nothing has to be installed inside the containers. It works
-# for rootless (run as the owning user) and rootful (run with sudo) Podman.
+# for rootless (run as the owning user) and rootful (run with sudo) Podman 5.x+.
+# It refuses to run against a remote Podman service, whose container PIDs do
+# not exist on this host.
 #
-# Requirements: bash >= 4, podman, and any POSIX awk (mawk, gawk, busybox awk).
-# Assumes a little-endian host (x86_64, arm64), which is how /proc encodes
-# socket addresses there.
+# Requirements: bash >= 4, podman >= 5, od (coreutils or busybox) and any
+# POSIX awk (mawk, gawk, busybox awk). Little- and big-endian hosts are both
+# supported; the byte order is detected at startup.
 #
 # Environment overrides (mainly for testing):
-#   PODMAN             podman executable to call         (default: podman)
-#   PODMAN_AUDIT_PROC  procfs root to read sockets from  (default: /proc)
-#   NO_COLOR           disable colors when set to anything (https://no-color.org)
+#   PODMAN                   podman executable to call          (default: podman)
+#   PODMAN_AUDIT_PROC        procfs root to read sockets from   (default: /proc)
+#   PODMAN_AUDIT_BYTE_ORDER  "little" or "big"; skips detection (default: detect)
+#   NO_COLOR                 disable colors when set to anything (https://no-color.org)
+#
+# Exit status: 0 success, 1 named container not running / podman or output
+# failure, 2 usage error, 3 audit incomplete (a container stopped or restarted
+# mid-run, or a socket table could not be read completely; re-run).
 
 set -uo pipefail
 
-readonly VERSION="2.0.0"
+# Byte-wise sorting and matching, independent of the caller's locale.
+export LC_ALL=C
+
+readonly VERSION="2.1.0"
 readonly PODMAN="${PODMAN:-podman}"
 readonly PROC="${PODMAN_AUDIT_PROC:-/proc}"
 
@@ -28,8 +38,8 @@ readonly PROC="${PODMAN_AUDIT_PROC:-/proc}"
 readonly STATE_TCP_LISTEN="0A"
 readonly STATE_UDP_UNCONN="07"
 
-# One `podman inspect` call returns everything we need, one line per container.
-# Container names cannot contain '|', so it is a safe field separator.
+# One `podman container inspect` call returns everything we need, one line per
+# container. Container names cannot contain '|', so it is a safe separator.
 # shellcheck disable=SC2016  # Go template, not shell expansion
 readonly INSPECT_FORMAT='{{.ID}}|{{.Name}}|{{.State.Pid}}|{{.HostConfig.NetworkMode}}|{{.IsInfra}}|{{.Pod}}|{{range $p, $c := .NetworkSettings.Ports}}{{range $c}}{{$p}}={{.HostPort}},{{end}}{{end}}'
 
@@ -59,15 +69,27 @@ Status codes:
   [L]  loopback-only  listening, but only on 127.0.0.1 / ::1
   [✗]  none           no listening sockets
   [!]  denied         the container's socket tables in /proc are not readable
+  [?]  incomplete     stopped or restarted during the audit, or its socket
+                      tables could not be read completely; re-run
   [H]  host network   uses the host's network stack (not audited)
   [=]  shared         shares a network namespace (pod, --network container:)
                       with another listed container, which is audited instead
+
+Exit status:
+  0  success
+  1  a named container is not running, or podman or writing the output failed
+  2  unknown option
+  3  the audit is incomplete (see [?]); re-run
 EOF
 }
 
 die() {
     printf 'podman-network-audit: %s\n' "$*" >&2
     exit 1
+}
+
+warn() {
+    printf 'podman-network-audit: %s\n' "$*" >&2
 }
 
 # ── Argument parsing ──────────────────────────────────────────
@@ -90,6 +112,36 @@ while (($#)); do
     shift
 done
 
+# ── Environment checks ────────────────────────────────────────
+
+[[ -d $PROC ]] || die "procfs root '$PROC' is not a directory (check PODMAN_AUDIT_PROC)"
+
+# detect_byte_order — set REPLY to "little" or "big" from how this host lays
+# out a 16-bit integer, or to "" if od is unavailable.
+detect_byte_order() {
+    local probe
+    probe=$(printf '\001\000' | od -An -tx2 2>/dev/null) || probe=""
+    case ${probe//[[:space:]]/} in
+        0001) REPLY=little ;;
+        0100) REPLY=big ;;
+        *) REPLY="" ;;
+    esac
+}
+
+# /proc prints IPv4 addresses and each 32-bit word of an IPv6 address as a
+# native-endian integer, so decoding depends on the host byte order.
+if [[ -n ${PODMAN_AUDIT_BYTE_ORDER:-} ]]; then
+    BYTE_ORDER=$PODMAN_AUDIT_BYTE_ORDER
+    [[ $BYTE_ORDER == little || $BYTE_ORDER == big ]] ||
+        die "PODMAN_AUDIT_BYTE_ORDER must be 'little' or 'big', not '$BYTE_ORDER'"
+else
+    detect_byte_order
+    BYTE_ORDER=$REPLY
+    [[ -n $BYTE_ORDER ]] ||
+        die "cannot detect the host byte order (is od installed?); set PODMAN_AUDIT_BYTE_ORDER=little or big"
+fi
+readonly BYTE_ORDER
+
 # ── Colors ────────────────────────────────────────────────────
 
 if [[ $COLOR_MODE == always ]] ||
@@ -101,20 +153,43 @@ else
     C_RED="" C_GREEN="" C_BLUE="" C_PURPLE="" C_YELLOW="" C_GRAY="" C_NC=""
 fi
 
+# ── Output buffer ─────────────────────────────────────────────
+# The report is assembled in memory and written with one checked write, so an
+# interrupted run prints nothing instead of half a table, and a failed write
+# (disk full, closed stdout) is an error instead of a silently truncated file.
+
+OUTPUT=""
+
+# out FORMAT [ARG...] — append printf-formatted text to the report.
+out() {
+    local s
+    # shellcheck disable=SC2059  # the format string is the caller's
+    printf -v s "$@"
+    OUTPUT+=$s
+}
+
 # ── Address decoding ──────────────────────────────────────────
 # Helpers return their result in REPLY (or ADDR_* globals) instead of
 # printing it, to avoid a subshell per socket.
 
-# hex_to_dotted HEX8 — little-endian /proc IPv4 address → dotted quad.
+# hex_to_dotted HEX8 — native-endian /proc IPv4 address → dotted quad.
 hex_to_dotted() {
     local h=$1
-    REPLY="$((16#${h:6:2})).$((16#${h:4:2})).$((16#${h:2:2})).$((16#${h:0:2}))"
+    if [[ $BYTE_ORDER == little ]]; then
+        REPLY="$((16#${h:6:2})).$((16#${h:4:2})).$((16#${h:2:2})).$((16#${h:0:2}))"
+    else
+        REPLY="$((16#${h:0:2})).$((16#${h:2:2})).$((16#${h:4:2})).$((16#${h:6:2}))"
+    fi
 }
 
 # v6_network_order HEX32 — /proc prints an IPv6 address as four 32-bit words
 # in host byte order; reorder them into network byte order (lowercase hex).
 v6_network_order() {
     local h=$1 out="" i w
+    if [[ $BYTE_ORDER == big ]]; then
+        REPLY=${h,,}
+        return
+    fi
     for i in 0 8 16 24; do
         w=${h:i:8}
         out+="${w:6:2}${w:4:2}${w:2:2}${w:0:2}"
@@ -161,12 +236,13 @@ compress_v6() {
 # Returns 1 for an address it cannot parse.
 classify_addr() {
     local hex=$1
+    [[ $hex =~ ^[0-9A-Fa-f]+$ ]] || return 1
     if ((${#hex} == 8)); then
         hex_to_dotted "$hex"
         ADDR_TEXT=$REPLY
         if [[ $hex == 00000000 ]]; then
             ADDR_SCOPE=any4
-        elif [[ ${hex:6:2} == 7[Ff] ]]; then
+        elif [[ $ADDR_TEXT == 127.* ]]; then
             ADDR_SCOPE=lo
         else
             ADDR_SCOPE=v4
@@ -195,30 +271,79 @@ classify_addr() {
     esac
 }
 
+# ── Process identity ──────────────────────────────────────────
+
+# proc_start_time PID — set REPLY to the process start time (field 22 of
+# $PROC/PID/stat, in clock ticks since boot), or "" and return 1 if it cannot
+# be read. Used to notice a container restart or PID reuse mid-audit.
+proc_start_time() {
+    local stat=""
+    local -a fields=()
+    REPLY=""
+    { IFS= read -r stat <"$PROC/$1/stat"; } 2>/dev/null
+    [[ $stat == *") "* ]] || return 1
+    # Skip "pid (comm) "; comm may itself contain spaces and ')'.
+    read -ra fields <<<"${stat##*") "}"
+    # fields[0] is field 3 (state), so field 22 is fields[19].
+    [[ ${fields[19]:-} =~ ^[0-9]+$ ]] || return 1
+    REPLY=${fields[19]}
+}
+
+# pid_unchanged ID PID — true if podman still reports PID as the main process
+# of container ID (i.e. it has not stopped or restarted).
+pid_unchanged() {
+    local now
+    now=$("$PODMAN" container inspect --format '{{.State.Pid}}' "$1" 2>/dev/null) || return 1
+    [[ $now == "$2" ]]
+}
+
 # ── Socket collection ─────────────────────────────────────────
 
 # list_sockets PID — print "proto hexaddr hexport" for each listening socket
-# in the network namespace of PID. Returns 2 if the TCP table is unreadable.
-# Uses plain POSIX awk; hex → decimal conversion happens in bash.
+# in the network namespace of PID. Returns:
+#   0  every table was read and parsed
+#   2  $PROC/PID exists but its TCP table is not readable (permissions)
+#   3  $PROC/PID does not exist (process gone, or hidden by hidepid)
+#   4  a table was missing, unreadable, empty, truncated or unparsable
+# Uses plain POSIX awk (no interval expressions); hex → decimal is done in bash.
 list_sockets() {
-    local base="$PROC/$1/net" file state
-    [[ -r $base/tcp ]] || return 2
+    local dir="$PROC/$1" file state alen
+    [[ -d $dir ]] || return 3
+    [[ -r $dir/net/tcp ]] || return 2
     for file in tcp tcp6 udp udp6; do
-        # tcp6/udp6 do not exist when IPv6 is disabled in the namespace.
-        [[ -r $base/$file ]] || continue
+        if [[ ! -e $dir/net/$file ]]; then
+            # tcp6/udp6 do not exist when IPv6 is disabled in the namespace.
+            [[ $file == *6 ]] && continue
+            return 4
+        fi
         case $file in
             tcp*) state=$STATE_TCP_LISTEN ;;
             *) state=$STATE_UDP_UNCONN ;;
         esac
-        awk -v proto="${file%6}" -v want="$state" '
-            NR > 1 && $4 == want {
-                split($2, local_addr, ":")
-                split($3, remote_addr, ":")
+        case $file in
+            *6) alen=32 ;;
+            *) alen=8 ;;
+        esac
+        awk -v proto="${file%6}" -v want="$state" -v alen="$alen" '
+            function is_hex(s) { return s != "" && s !~ /[^0-9A-Fa-f]/ }
+            NR == 1 { next }                      # column header
+            NF < 4 { bad = 1; exit }              # truncated line
+            $4 != want { next }
+            {
+                if (split($2, local_addr, ":") != 2 || split($3, remote_addr, ":") != 2 ||
+                    length(local_addr[1]) != alen || !is_hex(local_addr[1]) ||
+                    length(local_addr[2]) != 4 || !is_hex(local_addr[2]) ||
+                    length(remote_addr[2]) != 4 || !is_hex(remote_addr[2])) {
+                    bad = 1
+                    exit
+                }
                 if (local_addr[2] == "0000") next
                 # A UDP socket with a remote peer is a client, not a listener.
                 if (proto == "udp" && remote_addr[2] != "0000") next
                 print proto, local_addr[1], local_addr[2]
-            }' "$base/$file" 2>/dev/null
+            }
+            # A real table always has a header line, so NR == 0 is a failed read.
+            END { if (bad || NR == 0) exit 3 }' "$dir/net/$file" 2>/dev/null || return 4
     done
     return 0
 }
@@ -238,7 +363,7 @@ parse_port_map() {
         [[ $entry == *=* ]] || continue
         key=${entry%%=*}
         host=${entry#*=}
-        [[ -n $host ]] || continue
+        [[ -n $key && -n $host ]] || continue
         [[ ",${PORT_MAP[$key]:-}," == *",$host,"* ]] && continue
         PORT_MAP[$key]+="${PORT_MAP[$key]:+,}$host"
     done
@@ -247,7 +372,7 @@ parse_port_map() {
 # ── Per-container audit ───────────────────────────────────────
 
 # audit_container PID PORTS — classify one network namespace. Sets:
-#   AUDIT_STATUS   dual | v6 | v4 | loopback | none | denied
+#   AUDIT_STATUS   dual | v6 | v4 | loopback | none | denied | missing | unreadable
 #   LABELS_PLAIN   listener labels without color codes (for width math)
 #   LABELS_COLOR   the same labels with color codes
 audit_container() {
@@ -258,10 +383,12 @@ audit_container() {
 
     sockets=$(list_sockets "$pid")
     rc=$?
-    if ((rc == 2)); then
-        AUDIT_STATUS=denied
-        return
-    fi
+    case $rc in
+        0) ;;
+        2) AUDIT_STATUS=denied; return ;;
+        3) AUDIT_STATUS=missing; return ;;
+        *) AUDIT_STATUS=unreadable; return ;;
+    esac
 
     parse_port_map "$2"
 
@@ -270,7 +397,10 @@ audit_container() {
     local -a rows=()
     while read -r proto hex hport; do
         [[ -n $proto ]] || continue
-        classify_addr "$hex" || continue
+        if ! [[ $hport =~ ^[0-9A-Fa-f]{4}$ ]] || ! classify_addr "$hex"; then
+            AUDIT_STATUS=unreadable
+            return
+        fi
         port=$((16#$hport))
         case $ADDR_SCOPE in
             # With the Linux default net.ipv6.bindv6only=0, a socket bound to
@@ -314,7 +444,13 @@ audit_container() {
     done < <(printf '%s\n' "${rows[@]}" | sort)
 }
 
-# print_wrapped INDENT WIDTH — print LABELS_COLOR as space-separated words,
+# set_label TEXT — make TEXT the only (uncolored) label of the current row.
+set_label() {
+    LABELS_PLAIN=("$1")
+    LABELS_COLOR=("$1")
+}
+
+# print_wrapped INDENT WIDTH — append LABELS_COLOR as space-separated words,
 # wrapping at WIDTH visible characters with continuation lines indented.
 print_wrapped() {
     local indent=$1 width=$2 pad i len line_len=0
@@ -322,25 +458,38 @@ print_wrapped() {
     for i in "${!LABELS_PLAIN[@]}"; do
         len=${#LABELS_PLAIN[i]}
         if ((line_len > 0 && line_len + 1 + len > width)); then
-            printf '\n%s' "$pad"
+            out '\n%s' "$pad"
             line_len=0
         fi
         if ((line_len > 0)); then
-            printf ' '
+            out ' '
             line_len=$((line_len + 1))
         fi
-        printf '%s' "${LABELS_COLOR[i]}"
+        out '%s' "${LABELS_COLOR[i]}"
         line_len=$((line_len + len))
     done
-    printf '\n'
+    out '\n'
 }
 
 # ── Gather container data ─────────────────────────────────────
 
 command -v "$PODMAN" >/dev/null 2>&1 || die "podman not found (set PODMAN=/path/to/podman)"
 
-ps_out=$("$PODMAN" ps --format '{{.ID}}') || die "'podman ps' failed"
-mapfile -t ps_ids < <(printf '%s\n' "$ps_out" | sed '/^$/d')
+# With a remote service (CONTAINER_HOST, CONTAINER_CONNECTION, --remote,
+# podman-remote) the PIDs podman reports belong to another machine, and
+# reading them from the local /proc would audit unrelated processes.
+remote=$("$PODMAN" info --format '{{.Host.ServiceIsRemote}}' 2>/dev/null) || remote=""
+[[ $remote == true ]] &&
+    die "podman is connected to a remote service; run this script on the host that runs the containers"
+
+ps_out=$("$PODMAN" ps --no-trunc --format '{{.ID}}|{{.Names}}') || die "'podman ps' failed"
+ps_ids=()
+declare -A PS_NAME=()
+while IFS='|' read -r id name; do
+    [[ -n $id ]] || continue
+    ps_ids+=("$id")
+    PS_NAME[$id]=$name
+done <<<"$ps_out"
 if ((${#ps_ids[@]} == 0)); then
     echo "No running containers found." >&2
     ((${#TARGETS[@]} == 0)) || exit 1
@@ -348,9 +497,12 @@ if ((${#ps_ids[@]} == 0)); then
 fi
 
 # A container can exit between `ps` and `inspect`; podman then prints the
-# others and returns non-zero, so only an empty result is an error.
-inspect_out=$("$PODMAN" inspect --format "$INSPECT_FORMAT" "${ps_ids[@]}" 2>/dev/null)
-[[ -n $inspect_out ]] || die "'podman inspect' returned no data"
+# others and returns non-zero. Those containers are reported below.
+inspect_out=$("$PODMAN" container inspect --format "$INSPECT_FORMAT" "${ps_ids[@]}" 2>/dev/null)
+if [[ -z $inspect_out ]]; then
+    inspect_err=$("$PODMAN" container inspect --format "$INSPECT_FORMAT" "${ps_ids[@]}" 2>&1 >/dev/null)
+    die "'podman container inspect' returned no data${inspect_err:+: $inspect_err}"
+fi
 
 # Pod IDs → names, for a friendlier "Network" column. Optional.
 declare -A POD_NAMES=()
@@ -359,17 +511,29 @@ while IFS='|' read -r pod_id pod_name; do
 done < <("$PODMAN" pod ps --no-trunc --format '{{.ID}}|{{.Name}}' 2>/dev/null)
 
 declare -A ID_TO_NAME=()
-c_name=() c_pid=() c_mode=() c_infra=() c_pod=() c_ports=()
+c_id=() c_name=() c_pid=() c_mode=() c_infra=() c_pod=() c_ports=()
 while IFS='|' read -r id name pid mode infra pod ports; do
-    [[ -n $id ]] || continue
+    [[ -n $id && -n $name ]] || continue
     ID_TO_NAME[$id]=$name
-    c_name+=("$name") c_pid+=("$pid") c_mode+=("$mode")
+    c_id+=("$id") c_name+=("$name") c_pid+=("$pid") c_mode+=("$mode")
     c_infra+=("$infra") c_pod+=("$pod") c_ports+=("$ports")
 done <<<"$inspect_out"
 
+exit_code=0
+incomplete_count=0
+
+# Containers listed by `ps` but missing from `inspect` stopped in between.
+# With names given, the "no running container named" check covers them.
+if ((${#TARGETS[@]} == 0)); then
+    for id in "${ps_ids[@]}"; do
+        [[ -n ${ID_TO_NAME[$id]+set} ]] && continue
+        warn "container ${PS_NAME[$id]:-${id:0:12}} stopped before it could be inspected; not audited"
+        incomplete_count=$((incomplete_count + 1))
+    done
+fi
+
 # ── Select and order containers ───────────────────────────────
 
-exit_code=0
 selected=()
 if ((${#TARGETS[@]})); then
     for target in "${TARGETS[@]}"; do
@@ -381,7 +545,7 @@ if ((${#TARGETS[@]})); then
             fi
         done
         if ! $found; then
-            printf 'podman-network-audit: no running container named %s\n' "$target" >&2
+            warn "no running container named $target"
             exit_code=1
         fi
     done
@@ -392,7 +556,10 @@ else
         [[ ${c_infra[i]} == true ]] || selected+=("$i")
     done
 fi
-((${#selected[@]})) || exit "$exit_code"
+if ((${#selected[@]} == 0)); then
+    ((exit_code == 0 && incomplete_count > 0)) && exit_code=3
+    exit "$exit_code"
+fi
 
 # Sort by name, dropping duplicates (same name given twice).
 mapfile -t selected < <(
@@ -402,9 +569,10 @@ mapfile -t selected < <(
 
 HOST_NETNS=$(readlink /proc/self/ns/net 2>/dev/null || true)
 
-# Per selected container: display mode, network namespace, host-net flag.
+# Per selected container: display mode, network namespace, host-net flag,
+# PID validity and the process start time used to detect restarts.
 declare -A REP_FOR_NS=()
-c_display_mode=() c_ns=() c_is_host=()
+c_display_mode=() c_ns=() c_is_host=() c_pid_ok=() c_start=()
 name_width=9 mode_width=7
 for i in "${selected[@]}"; do
     mode=${c_mode[i]}
@@ -418,19 +586,27 @@ for i in "${selected[@]}"; do
         display=$mode
     fi
     c_display_mode[i]=$display
+    c_ns[i]="" c_is_host[i]=false c_start[i]=""
 
-    ns=$(readlink "$PROC/${c_pid[i]}/ns/net" 2>/dev/null) || ns="pid:${c_pid[i]}"
-    c_ns[i]=$ns
-    if [[ $mode == host ]] || [[ -n $HOST_NETNS && $ns == "$HOST_NETNS" ]]; then
-        c_is_host[i]=true
-    else
-        c_is_host[i]=false
-        # One audited representative per namespace; prefer a container that
-        # owns its network over one that joined it with --network container:.
-        rep=${REP_FOR_NS[$ns]:-}
-        if [[ -z $rep ]] || { [[ ${c_mode[rep]} == container:* ]] && [[ $mode != container:* ]]; }; then
-            REP_FOR_NS[$ns]=$i
+    # PID 0 (or anything non-numeric) means the container stopped between
+    # `ps` and `inspect`; it is reported as incomplete, never read from /proc.
+    if [[ ${c_pid[i]} =~ ^[1-9][0-9]*$ ]]; then
+        c_pid_ok[i]=true
+        proc_start_time "${c_pid[i]}" && c_start[i]=$REPLY
+        ns=$(readlink "$PROC/${c_pid[i]}/ns/net" 2>/dev/null) || ns="pid:${c_pid[i]}"
+        c_ns[i]=$ns
+        if [[ $mode == host ]] || [[ -n $HOST_NETNS && $ns == "$HOST_NETNS" ]]; then
+            c_is_host[i]=true
+        else
+            # One audited representative per namespace; prefer a container that
+            # owns its network over one that joined it with --network container:.
+            rep=${REP_FOR_NS[$ns]:-}
+            if [[ -z $rep ]] || { [[ ${c_mode[rep]} == container:* ]] && [[ $mode != container:* ]]; }; then
+                REP_FOR_NS[$ns]=$i
+            fi
         fi
+    else
+        c_pid_ok[i]=false
     fi
 
     ((${#c_name[i]} > name_width)) && name_width=${#c_name[i]}
@@ -440,18 +616,22 @@ done
 # ── Main loop ─────────────────────────────────────────────────
 
 indent=$((4 + name_width + 1 + mode_width + 1))
+# Terminal width comes from tput or $COLUMNS; anything that is not a plain
+# positive integer is ignored, because it is used in arithmetic.
 if [[ -t 1 ]]; then
-    cols=$(tput cols 2>/dev/null || echo 120)
+    cols=$(tput cols 2>/dev/null) || cols=""
 else
-    cols=${COLUMNS:-120}
+    cols=${COLUMNS:-}
 fi
+[[ $cols =~ ^[1-9][0-9]{0,4}$ ]] || cols=120
 list_width=$((cols - indent))
 ((list_width < 30)) && list_width=30
 
 if ! $SHOW_SUMMARY; then
-    printf '%s    %-*s %-*s %s%s\n' "$C_GRAY" "$name_width" "Container" "$mode_width" "Network" \
+    out '%s    %-*s %-*s %s%s\n' "$C_GRAY" "$name_width" "Container" "$mode_width" "Network" \
         "Listeners (-> published host port)" "$C_NC"
-    printf '%s%s%s\n' "$C_GRAY" "$(printf '%*s' "$((indent + 36))" '' | tr ' ' '-')" "$C_NC"
+    printf -v rule '%*s' "$((indent + 36))" ''
+    out '%s%s%s\n' "$C_GRAY" "${rule// /-}" "$C_NC"
 fi
 
 dual_count=0 v6_count=0 v4_count=0 loopback_count=0 none_count=0
@@ -459,39 +639,71 @@ denied_count=0 hostnet_count=0 shared_count=0
 
 for i in "${selected[@]}"; do
     pid=${c_pid[i]}
-    [[ -n $pid && $pid != 0 ]] || continue   # exited since `podman ps`
     LABELS_PLAIN=() LABELS_COLOR=()
 
-    if ${c_is_host[i]}; then
-        hostnet_count=$((hostnet_count + 1))
-        symbol="H" color=$C_YELLOW
-        LABELS_PLAIN=("(host network - see the host's own sockets)")
-        LABELS_COLOR=("${LABELS_PLAIN[0]}")
+    if ! ${c_pid_ok[i]}; then
+        AUDIT_STATUS=stopped
+    elif ${c_is_host[i]}; then
+        AUDIT_STATUS=host
     elif [[ ${REP_FOR_NS[${c_ns[i]}]} != "$i" ]]; then
-        shared_count=$((shared_count + 1))
-        symbol="=" color=$C_GRAY
-        LABELS_PLAIN=("(shares network with ${c_name[${REP_FOR_NS[${c_ns[i]}]}]})")
-        LABELS_COLOR=("${LABELS_PLAIN[0]}")
+        AUDIT_STATUS=shared
     else
         audit_container "$pid" "${c_ports[i]}"
+
+        # The PID must still be the same process after its tables were read;
+        # otherwise the container restarted (or the PID was reused) mid-read.
+        if [[ $AUDIT_STATUS != missing && -n ${c_start[i]} ]]; then
+            if ! proc_start_time "$pid" || [[ $REPLY != "${c_start[i]}" ]]; then
+                AUDIT_STATUS=restarted
+            fi
+        fi
+
+        # Ask podman whether the container still has this PID, to tell a
+        # stopped/restarted container apart from a hidden or unreadable one.
         case $AUDIT_STATUS in
-            dual) symbol="D" color=$C_PURPLE; dual_count=$((dual_count + 1)) ;;
-            v6) symbol="6" color=$C_GREEN; v6_count=$((v6_count + 1)) ;;
-            v4) symbol="4" color=$C_BLUE; v4_count=$((v4_count + 1)) ;;
-            loopback) symbol="L" color=$C_GRAY; loopback_count=$((loopback_count + 1)) ;;
-            none)
-                symbol="✗" color=$C_RED; none_count=$((none_count + 1))
-                LABELS_PLAIN=("No listeners") LABELS_COLOR=("No listeners")
+            missing)
+                # /proc/PID is invisible but podman still reports it: hidepid.
+                if pid_unchanged "${c_id[i]}" "$pid"; then AUDIT_STATUS=denied; else AUDIT_STATUS=restarted; fi
                 ;;
-            denied)
-                symbol="!" color=$C_RED; denied_count=$((denied_count + 1))
-                LABELS_PLAIN=("Access denied to $PROC/$pid/net") LABELS_COLOR=("${LABELS_PLAIN[0]}")
+            unreadable)
+                pid_unchanged "${c_id[i]}" "$pid" || AUDIT_STATUS=restarted
                 ;;
         esac
     fi
 
+    case $AUDIT_STATUS in
+        dual) symbol="D" color=$C_PURPLE; dual_count=$((dual_count + 1)) ;;
+        v6) symbol="6" color=$C_GREEN; v6_count=$((v6_count + 1)) ;;
+        v4) symbol="4" color=$C_BLUE; v4_count=$((v4_count + 1)) ;;
+        loopback) symbol="L" color=$C_GRAY; loopback_count=$((loopback_count + 1)) ;;
+        none)
+            symbol="✗" color=$C_RED; none_count=$((none_count + 1))
+            set_label "No listeners"
+            ;;
+        denied)
+            symbol="!" color=$C_RED; denied_count=$((denied_count + 1))
+            set_label "Access denied to $PROC/$pid/net"
+            ;;
+        host)
+            symbol="H" color=$C_YELLOW; hostnet_count=$((hostnet_count + 1))
+            set_label "(host network - see the host's own sockets)"
+            ;;
+        shared)
+            symbol="=" color=$C_GRAY; shared_count=$((shared_count + 1))
+            set_label "(shares network with ${c_name[${REP_FOR_NS[${c_ns[i]}]}]})"
+            ;;
+        stopped | restarted | unreadable)
+            symbol="?" color=$C_YELLOW; incomplete_count=$((incomplete_count + 1))
+            case $AUDIT_STATUS in
+                stopped) set_label "(stopped before it could be audited)" ;;
+                restarted) set_label "(stopped or restarted during the audit - re-run)" ;;
+                unreadable) set_label "(could not read every socket table in $PROC/$pid/net - re-run)" ;;
+            esac
+            ;;
+    esac
+
     if ! $SHOW_SUMMARY; then
-        printf '%s[%s]%s %-*s %-*s ' "$color" "$symbol" "$C_NC" \
+        out '%s[%s]%s %-*s %-*s ' "$color" "$symbol" "$C_NC" \
             "$name_width" "${c_name[i]}" "$mode_width" "${c_display_mode[i]}"
         print_wrapped "$indent" "$list_width"
     fi
@@ -507,17 +719,24 @@ else
     percent="n/a (no containers with reachable listeners)"
 fi
 
-$SHOW_SUMMARY || echo
-echo "=== Summary ==="
-echo "Dual-Stack:     $dual_count"
-echo "IPv6-Only:      $v6_count"
-echo "IPv4-Only:      $v4_count"
-echo "Loopback-Only:  $loopback_count"
-echo "No Listeners:   $none_count"
-echo "Access Denied:  $denied_count"
-echo "Host Network:   $hostnet_count  (not audited)"
-echo "Shared Netns:   $shared_count  (counted once, under the container they share with)"
-echo
-echo "IPv6 Capable:   $percent"
+$SHOW_SUMMARY || out '\n'
+out '%s\n' "=== Summary ===" \
+    "Dual-Stack:     $dual_count" \
+    "IPv6-Only:      $v6_count" \
+    "IPv4-Only:      $v4_count" \
+    "Loopback-Only:  $loopback_count" \
+    "No Listeners:   $none_count" \
+    "Access Denied:  $denied_count" \
+    "Incomplete:     $incomplete_count  (stopped, restarted or unreadable during the audit; re-run)" \
+    "Host Network:   $hostnet_count  (not audited)" \
+    "Shared Netns:   $shared_count  (counted once, under the container they share with)" \
+    "" \
+    "IPv6 Capable:   $percent"
 
+if ! printf '%s' "$OUTPUT"; then
+    warn "could not write the report to standard output"
+    exit 1
+fi
+
+((exit_code == 0 && incomplete_count > 0)) && exit_code=3
 exit "$exit_code"
