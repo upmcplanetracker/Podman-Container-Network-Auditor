@@ -1,7 +1,7 @@
 Podman Container Network Auditor
 ================================
 
-A lightweight shell script that audits running Podman containers for IPv6, dual-stack, IPv4-only and loopback-only listeners.
+A lightweight shell script that audits running Podman (5.x+) containers for IPv6, dual-stack, IPv4-only and loopback-only listeners.
 
 * * *
 
@@ -10,14 +10,14 @@ What it does
 
 The script walks through every running Podman container and reads the socket tables of its network namespace (`/proc/<pid>/net/tcp`, `tcp6`, `udp` and `udp6`). It lists each container's listening TCP and UDP sockets, shows which host ports they are published on, and classifies the container by the address families it can be reached on.
 
-Nothing is installed or run inside the containers.
+Nothing is installed or run inside the containers, and nothing is written anywhere except the report on standard output.
 
 * * *
 
 Features
 --------
 
-*   **No extra dependencies** - needs only bash 4+, Podman and any POSIX `awk` (mawk, gawk and busybox awk all work)
+*   **No extra dependencies** - needs only bash 4+, Podman 5+, `od` and any POSIX `awk` (mawk, gawk and busybox awk all work)
 *   **Color-coded output** - colors turn off automatically when piped, with `--no-color`, or when `NO_COLOR` is set
 *   **Smart wrapping** - long listener lists wrap to the terminal width with aligned indentation
 *   **TCP and UDP** - lists UDP listeners (DNS, WireGuard, mDNS, ...) as well as TCP
@@ -28,6 +28,8 @@ Features
 *   **Summary mode** - quick statistics with `--summary`
 *   **Container filtering** - audit one or more containers by exact name
 *   **Rootless & rootful** - works with both user and system containers
+*   **No silent gaps** - a container that stops or restarts mid-run, or a socket table that cannot be read completely, is shown as `[?]` and the script exits `3` instead of reporting partial data as complete
+*   **Little- and big-endian hosts** - byte order is detected at startup (x86_64, arm64, s390x, ...)
 
 * * *
 
@@ -44,6 +46,7 @@ Each container gets a status:
 | `[L]` | **Loopback-only**: listening, but only on `127.0.0.1` / `::1`, so nothing outside the container can connect |
 | `[✗]` | **No listeners**: running but not listening (usually an outbound-only client) |
 | `[!]` | **Access denied**: the container's socket tables in `/proc` could not be read |
+| `[?]` | **Incomplete**: the container stopped or restarted during the audit, or its socket tables could not be read completely. Re-run |
 | `[H]` | **Host network**: uses the host's network stack, so it is not audited separately |
 | `[=]` | **Shared**: shares a network namespace (a pod, or `--network container:`) with another listed container, which is audited instead |
 
@@ -69,6 +72,7 @@ What it doesn't do
 *   **External network scanning**: it checks the container's socket state, not whether the host or the network actually lets traffic through.
 *   **Host-side reachability**: with rootless networking (pasta, rootlessport), Podman can forward IPv6 connections on the host to a container that only listens on IPv4. A `[4]` container can therefore still be reachable over IPv6 from outside; the status describes what the application inside listens on.
 *   **Configuration changes**: it is a read-only auditing tool.
+*   **Remote Podman**: with `CONTAINER_HOST`, `CONTAINER_CONNECTION`, `--remote` or `podman-remote`, container PIDs belong to another machine, so the script refuses to run. Run it on the host that runs the containers.
 
 * * *
 
@@ -78,7 +82,8 @@ Usage
 ### Prerequisites
 
 *   bash 4 or newer
-*   Podman
+*   Podman 5.x or newer
+*   `od` (coreutils or busybox; used once to detect the host byte order)
 *   Any POSIX `awk` (Ubuntu's default mawk is fine)
 
 ### Installation
@@ -121,7 +126,22 @@ Usage
 | `-h`, `--help` | Show help |
 | `-V`, `--version` | Show the version |
 
-The exit code is `0` on success, `1` if a named container is not running or Podman fails, and `2` for an unknown option.
+| Exit code | Meaning |
+|-----------|---------|
+| `0` | Success |
+| `1` | A named container is not running, Podman failed, or the report could not be written (disk full, closed stdout) |
+| `2` | Unknown option |
+| `3` | Audit incomplete: a container stopped or restarted mid-run, or a socket table could not be read completely (`[?]` rows, or a warning on stderr). Re-run |
+
+When both `1` and `3` apply, the exit code is `1`.
+
+| Environment variable | Effect |
+|----------------------|--------|
+| `NO_COLOR` | Disable colors (unless `--color` is given) |
+| `COLUMNS` | Wrap width when output is not a terminal; ignored unless it is a positive integer |
+| `PODMAN` | Podman executable to call (default `podman`) |
+| `PODMAN_AUDIT_PROC` | procfs root to read sockets from (default `/proc`); must exist |
+| `PODMAN_AUDIT_BYTE_ORDER` | `little` or `big`; skips byte-order detection |
 
 * * *
 
@@ -150,12 +170,13 @@ Example from a mixed set of containers:
     Loopback-Only:  1
     No Listeners:   1
     Access Denied:  0
+    Incomplete:     0  (stopped, restarted or unreadable during the audit; re-run)
     Host Network:   1  (not audited)
     Shared Netns:   1  (counted once, under the container they share with)
 
     IPv6 Capable:   66% (4 of 6 containers with reachable listeners)
 
-The **IPv6 Capable** percentage is the share of containers with externally reachable listeners (`[D]`, `[6]` and `[4]`) that can be reached over IPv6. Loopback-only, non-listening, host-network, shared and unreadable containers are left out of it.
+The **IPv6 Capable** percentage is the share of containers with externally reachable listeners (`[D]`, `[6]` and `[4]`) that can be reached over IPv6. Loopback-only, non-listening, host-network, shared, unreadable and incomplete containers are left out of it.
 
 * * *
 
@@ -172,8 +193,11 @@ Tips & Tricks
 
 ### Export for Reporting
 
-    # Colors are turned off automatically when the output is not a terminal
-    ./podman-network-audit > audit-report.txt
+    # Colors are turned off automatically when the output is not a terminal.
+    # The report is written in one go at the end, and the exit code is non-zero
+    # if it is incomplete or the write fails, so this keeps the previous report
+    # unless the new one is complete:
+    ./podman-network-audit > audit-report.txt.new && mv audit-report.txt.new audit-report.txt
 
 * * *
 
@@ -191,7 +215,15 @@ Troubleshooting
 
 ### `[!]` Access denied
 
-*   The container's `/proc/<pid>/net` tables could not be read. This can happen when `/proc` is mounted with `hidepid`, or when auditing another user's rootless containers. Run the script as the user that owns the containers, or with `sudo` for rootful ones.
+*   The container's `/proc/<pid>/net` tables could not be read. This can happen when `/proc` is mounted with `hidepid` (the PID is then invisible, and Podman confirms the container is still running), or when auditing another user's rootless containers. Run the script as the user that owns the containers, or with `sudo` for rootful ones.
+
+### `[?]` Incomplete / exit code 3
+
+*   The container stopped, restarted (new PID or a reused PID, detected from the process start time) or its socket tables could not be read completely while the script ran. Containers that stopped between `podman ps` and `podman inspect` are reported on stderr. Re-run the script; if a container keeps showing `[?]` with "could not read every socket table", check `/proc/<pid>/net/{tcp,tcp6,udp,udp6}` by hand.
+
+### "podman is connected to a remote service"
+
+*   Podman is talking to a remote service, so the reported PIDs do not exist on this machine. Unset `CONTAINER_HOST` / `CONTAINER_CONNECTION`, or run the script on the container host.
 
 ### Missing colors
 
@@ -207,5 +239,5 @@ Contributions are welcome! Please submit issues and pull requests on GitHub.
 ### Development
 
 *   The script targets bash 4+ and must keep working with mawk, gawk and busybox awk (no `strtonum` or other gawk-only functions)
-*   Run `shellcheck podman-network-audit tests/run-tests.sh` and `tests/run-tests.sh` before opening a pull request. The tests use a fake `podman` and a mock `/proc`, so they need no containers and run with every installed awk.
+*   Run `shellcheck podman-network-audit tests/run-tests.sh` and `tests/run-tests.sh` before opening a pull request. The tests use a fake `podman` and a mock `/proc`, so they need no containers and run with every installed awk. They also cover containers stopping or restarting mid-run, unreadable and malformed socket tables, big-endian decoding, a remote Podman service and failed output writes.
 *   Test against real containers in both rootless and rootful modes

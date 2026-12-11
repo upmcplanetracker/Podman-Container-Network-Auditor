@@ -11,10 +11,14 @@
 
 set -uo pipefail
 
-ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd) || exit 1
 SCRIPT="$ROOT/podman-network-audit"
-WORK=$(mktemp -d)
+# Without a work dir every fixture path below would point at / instead.
+WORK=$(mktemp -d) || exit 1
+if [[ ! -d $WORK ]]; then echo "mktemp -d failed" >&2; exit 1; fi
 trap 'rm -rf "$WORK"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 failures=0
 passes=0
@@ -34,12 +38,21 @@ sock() {
     printf '   0: %s %s %s 00000000:00000000 00:00000000 00000000  1000        0 12345\n' "$2" "$3" "$4" >>"$file"
 }
 
-# mkproc PID NETNS — create /proc/PID with empty socket tables and a netns link.
+# stat_line PID STARTTIME — a /proc/PID/stat line. The comm field contains
+# ") " on purpose, to check that parsing skips to the last ") ".
+stat_line() {
+    printf '%s (odd) name) S %s%s\n' "$1" "$(printf '0 %.0s' {1..18})" "$2"
+}
+
+# mkproc PID NETNS [ROOT] — create ROOT/PID (default ROOT: $PROC) with empty
+# socket tables, a stat file and a netns link.
 mkproc() {
-    local dir="$PROC/$1/net"
-    mkdir -p "$dir" "$PROC/$1/ns"
+    local root=${3:-$PROC}
+    local dir="$root/$1/net"
+    mkdir -p "$dir" "$root/$1/ns"
     for f in tcp tcp6 udp udp6; do echo "$TCP_HEADER" >"$dir/$f"; done
-    ln -s "net:[$2]" "$PROC/$1/ns/net"
+    stat_line "$1" 1000 >"$root/$1/stat"
+    ln -s "net:[$2]" "$root/$1/ns/net"
 }
 
 ANY4=00000000
@@ -119,14 +132,93 @@ c115|a-joiner|115|container:$DUAL_ID|false||80/tcp=8080,
 c116|many|116|bridge|false||
 EOF
 
-cat >"$WORK/podman" <<EOF
+# ── Edge-case fixtures: races, unreadable and malformed tables ──
+
+# 201 stopped between `ps` and `inspect`: inspect reports PID 0.
+# 202 restarted after inspect: /proc/202 is gone, podman now reports PID 9202.
+# 203 hidden by hidepid: /proc/203 is invisible, podman still reports 203.
+# (/proc/201, /proc/202 and /proc/203 are deliberately not created.)
+# 204 malformed: a LISTEN line whose address is not hex.
+mkproc 204 1204
+sock "$PROC/204/net/tcp" "ZZZZZZZZ:0050" "$NOPEER4" 0A
+# 205 tcp6 exists but cannot be read (a directory stands in for EACCES/EIO,
+# since root ignores file modes).
+mkproc 205 1205
+rm "$PROC/205/net/tcp6" && mkdir "$PROC/205/net/tcp6"
+# 206 empty tcp table (read returned nothing).
+mkproc 206 1206
+: >"$PROC/206/net/tcp"
+# 207 healthy IPv4 listener, to check the rest of the run still works.
+mkproc 207 1207
+sock "$PROC/207/net/tcp" "$ANY4:0016" "$NOPEER4" 0A
+# 208 missing udp table (always present on a real kernel).
+mkproc 208 1208
+rm "$PROC/208/net/udp"
+
+cat >"$WORK/inspect-edge.txt" <<EOF
+e201|stopped|0|bridge|false||
+e202|restarted|202|bridge|false||
+e203|hidden|203|bridge|false||
+e204|malformed|204|bridge|false||
+e205|unreadable6|205|bridge|false||
+e206|emptytcp|206|bridge|false||
+e207|healthy|207|bridge|false||
+e208|noudp|208|bridge|false||
+EOF
+printf '%s\n' "e202|9202" >"$WORK/pids-now.txt"
+
+# Big-endian /proc encoding: 10.88.0.7:83, fd00::5:8080 and 127.0.0.1:9000.
+PROC_BE="$WORK/proc-be"
+mkproc 301 1301 "$PROC_BE"
+sock "$PROC_BE/301/net/tcp" "0A580007:0053" "$NOPEER4" 0A
+sock "$PROC_BE/301/net/tcp" "7F000001:2328" "$NOPEER4" 0A
+sock "$PROC_BE/301/net/tcp6" "FD000000000000000000000000000005:1F90" "$NOPEER6" 0A
+echo "b301|bigend|301|bridge|false||" >"$WORK/inspect-be.txt"
+
+# PID reuse / restart while the tables are read: an `awk` shim placed first
+# on PATH replaces /proc/401/stat (start time 1000 -> 2000) when the script
+# reads the socket tables, i.e. between the two start-time reads.
+PROC_FLIP="$WORK/proc-flip"
+mkproc 401 1401 "$PROC_FLIP"
+sock "$PROC_FLIP/401/net/tcp" "$ANY4:0050" "$NOPEER4" 0A
+stat_line 401 2000 >"$WORK/stat-2000"
+echo "f401|reused|401|bridge|false||" >"$WORK/inspect-flip.txt"
+FLIP_DIR="$WORK/flip"
+mkdir -p "$FLIP_DIR"
+cat >"$FLIP_DIR/awk" <<EOF
+#!/bin/sh
+cp "$WORK/stat-2000" "$PROC_FLIP/401/stat"
+exec "\$REAL_AWK" "\$@"
+EOF
+chmod +x "$FLIP_DIR/awk"
+
+# Fake podman. FAKE_INSPECT selects the fixture, FAKE_PS_EXTRA adds `ps`
+# rows that `inspect` does not know (containers that stopped in between),
+# FAKE_REMOTE fakes a remote service, $WORK/pids-now.txt overrides PIDs for
+# the PID re-check.
+cat >"$WORK/podman" <<'EOF'
 #!/usr/bin/env bash
-case "\$1" in
-    ps) cut -d'|' -f1 "$WORK/inspect.txt" ;;
-    inspect)
-        shift 3   # drop: inspect --format TEMPLATE
-        for id in "\$@"; do grep "^\$id|" "$WORK/inspect.txt"; done ;;
-    pod) echo "$POD_ID|mypod" ;;
+case "$1" in
+    info) echo "${FAKE_REMOTE:-false}" ;;
+    ps)
+        cut -d'|' -f1,2 "$FAKE_INSPECT"
+        [[ -z ${FAKE_PS_EXTRA:-} ]] || printf '%s\n' "$FAKE_PS_EXTRA" ;;
+    container)
+        [[ $2 == inspect ]] || exit 125
+        fmt=$4
+        shift 4   # drop: container inspect --format TEMPLATE
+        rc=0
+        for id in "$@"; do
+            line=$(grep "^$id|" "$FAKE_INSPECT") || { echo "Error: no such container $id" >&2; rc=125; continue; }
+            if [[ $fmt == '{{.State.Pid}}' ]]; then
+                now=$(grep "^$id|" "$FAKE_PIDS_NOW" 2>/dev/null | cut -d'|' -f2)
+                echo "${now:-$(cut -d'|' -f3 <<<"$line")}"
+            else
+                echo "$line"
+            fi
+        done
+        exit "$rc" ;;
+    pod) echo "$FAKE_POD_ID|mypod" ;;
     *) exit 125 ;;
 esac
 EOF
@@ -137,8 +229,10 @@ chmod +x "$WORK/podman"
 OUT=""
 RC=0
 run() {
-    OUT=$(PODMAN="$WORK/podman" PODMAN_AUDIT_PROC="$PROC" COLUMNS="${TEST_COLUMNS:-200}" \
-        PATH="$AWK_DIR:$PATH" "$SCRIPT" "$@" 2>&1)
+    OUT=$(PODMAN="$WORK/podman" PODMAN_AUDIT_PROC="${TEST_PROC:-$PROC}" COLUMNS="${TEST_COLUMNS:-200}" \
+        FAKE_INSPECT="${TEST_INSPECT:-$WORK/inspect.txt}" FAKE_PIDS_NOW="$WORK/pids-now.txt" \
+        FAKE_POD_ID="$POD_ID" FAKE_REMOTE="${FAKE_REMOTE:-}" FAKE_PS_EXTRA="${FAKE_PS_EXTRA:-}" \
+        REAL_AWK="$AWK_DIR/awk" PATH="${TEST_PATH_PREFIX:-}$AWK_DIR:$PATH" timeout 30 "$SCRIPT" "$@" 2>&1)
     RC=$?
 }
 
@@ -210,6 +304,65 @@ run_suite() {
 
     run --color v4only
     expect_line $'\033\\[1;94m\\[4\\]' "--color forces colors"
+
+    # ── Races, unreadable and malformed tables ──
+    TEST_INSPECT="$WORK/inspect-edge.txt" FAKE_PS_EXTRA="e299|vanished" run --no-color
+    expect_rc 3 "incomplete audit exits 3"
+    expect_line 'container vanished stopped before it could be inspected' "ps/inspect race reported on stderr"
+    expect_line '^\[\?\] stopped +bridge +\(stopped before it could be audited\)$' "PID 0 row is reported, not dropped"
+    expect_line '^\[\?\] restarted +bridge +\(stopped or restarted during the audit - re-run\)$' "vanished /proc/PID with new PID is a restart, not denied"
+    expect_line '^\[!\] hidden +bridge +Access denied' "invisible /proc/PID with unchanged PID is denied (hidepid)"
+    expect_line '^\[\?\] malformed +bridge +\(could not read every socket table' "non-hex address is not silently skipped"
+    expect_line '^\[\?\] unreadable6 +bridge +\(could not read every socket table' "unreadable tcp6 is not treated as IPv6 disabled"
+    expect_line '^\[\?\] emptytcp +bridge +\(could not read every socket table' "empty table is a failed read"
+    expect_line '^\[\?\] noudp +bridge +\(could not read every socket table' "missing IPv4 table is a failed read"
+    expect_line '^\[4\] healthy +bridge +0\.0\.0\.0:22$' "healthy container still audited"
+    expect_line '^Incomplete: +7 ' "incomplete count includes the vanished container"
+    expect_line '^Access Denied: +1$' "hidepid counted as denied"
+
+    TEST_INSPECT="$WORK/inspect-edge.txt" run --no-color healthy
+    expect_rc 0 "only incomplete containers change the exit code"
+
+    TEST_INSPECT="$WORK/inspect-edge.txt" run --no-color nope stopped
+    expect_rc 1 "missing name (1) takes precedence over incomplete (3)"
+
+    # Control: unchanged start time is a normal audit.
+    stat_line 401 1000 >"$PROC_FLIP/401/stat"
+    TEST_PROC="$PROC_FLIP" TEST_INSPECT="$WORK/inspect-flip.txt" run --no-color
+    expect_line '^\[4\] reused +bridge +0\.0\.0\.0:80$' "stable start time audits normally"
+    # stat says 1000 at gather time; the awk shim changes it to 2000.
+    TEST_PATH_PREFIX="$FLIP_DIR:" TEST_PROC="$PROC_FLIP" TEST_INSPECT="$WORK/inspect-flip.txt" run --no-color
+    expect_rc 3 "restart detected by start time"
+    expect_line '^\[\?\] reused +bridge +\(stopped or restarted during the audit - re-run\)$' "PID reuse not audited as the container"
+
+    # ── Byte order ──
+    PODMAN_AUDIT_BYTE_ORDER=big TEST_PROC="$PROC_BE" TEST_INSPECT="$WORK/inspect-be.txt" run --no-color
+    expect_rc 0 "big-endian run"
+    expect_line '^\[D\] bigend +bridge +10\.88\.0\.7:83 \[fd00::5\]:8080 127\.0\.0\.1:9000$' "big-endian addresses decoded"
+    PODMAN_AUDIT_BYTE_ORDER=middle run --no-color
+    expect_rc 1 "invalid PODMAN_AUDIT_BYTE_ORDER rejected"
+
+    # ── Environment ──
+    FAKE_REMOTE=true run --no-color
+    expect_rc 1 "remote podman refused"
+    expect_line 'remote service' "remote podman explained"
+
+    TEST_PROC="$WORK/no-such-proc" run --no-color
+    expect_rc 1 "missing PODMAN_AUDIT_PROC is an error, not all-denied"
+
+    TEST_COLUMNS="x[\$(touch $WORK/pwned)]" run --no-color v4only
+    expect_rc 0 "non-numeric COLUMNS ignored"
+    if [[ -e $WORK/pwned ]]; then fail "COLUMNS was evaluated as arithmetic"; rm -f "$WORK/pwned"; else pass; fi
+    TEST_COLUMNS=08 run --no-color v4only
+    expect_rc 0 "zero-padded COLUMNS does not crash (octal)"
+
+    # ── Output ──
+    if [[ -w /dev/full ]]; then
+        PODMAN="$WORK/podman" PODMAN_AUDIT_PROC="$PROC" FAKE_INSPECT="$WORK/inspect.txt" FAKE_POD_ID="$POD_ID" \
+            PATH="$AWK_DIR:$PATH" "$SCRIPT" --no-color >/dev/full 2>/dev/null
+        RC=$?
+        expect_rc 1 "failed stdout write is an error"
+    fi
 
     run --bogus
     expect_rc 2 "unknown option"
