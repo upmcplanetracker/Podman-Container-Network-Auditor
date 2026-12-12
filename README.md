@@ -241,3 +241,7 @@ Contributions are welcome! Please submit issues and pull requests on GitHub.
 *   The script targets bash 4+ and must keep working with mawk, gawk and busybox awk (no `strtonum` or other gawk-only functions)
 *   Run `shellcheck podman-network-audit tests/run-tests.sh` and `tests/run-tests.sh` before opening a pull request. The tests use a fake `podman` and a mock `/proc`, so they need no containers and run with every installed awk. They also cover containers stopping or restarting mid-run, unreadable and malformed socket tables, big-endian decoding, a remote Podman service and failed output writes.
 *   Test against real containers in both rootless and rootful modes
+
+## Hobby project
+
+I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this repository.
