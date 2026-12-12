@@ -244,4 +244,4 @@ Contributions are welcome! Please submit issues and pull requests on GitHub.
 
 ## Hobby project
 
-I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this repository.
+I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this repository. No thanks needed: I'm not doing this for attention.
