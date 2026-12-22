@@ -17,7 +17,7 @@ Nothing is installed or run inside the containers, and nothing is written anywhe
 Features
 --------
 
-*   **No extra dependencies** - needs only bash 4+, Podman 5+, `od` and any POSIX `awk` (mawk, gawk and busybox awk all work)
+*   **No extra dependencies** - needs only bash 4+, Podman 5+, coreutils or busybox (`od`, `sort`, `timeout`) and any POSIX `awk` (mawk, gawk and busybox awk all work)
 *   **Color-coded output** - colors turn off automatically when piped, with `--no-color`, or when `NO_COLOR` is set
 *   **Smart wrapping** - long listener lists wrap to the terminal width with aligned indentation
 *   **TCP and UDP** - lists UDP listeners (DNS, WireGuard, mDNS, ...) as well as TCP
@@ -83,19 +83,19 @@ Usage
 
 *   bash 4 or newer
 *   Podman 5.x or newer
-*   `od` (coreutils or busybox; used once to detect the host byte order)
+*   `od`, `sort` and `timeout` (coreutils or busybox)
 *   Any POSIX `awk` (Ubuntu's default mawk is fine)
 
 ### Installation
 
-    # Download the script
-    wget https://raw.githubusercontent.com/upmcplanetracker/Podman-Container-Network-Auditor/main/podman-network-audit
-
-    # Make it executable
-    chmod +x podman-network-audit
+    # Download, then replace any installed version in one step
+    wget -O podman-network-audit.new https://raw.githubusercontent.com/upmcplanetracker/Podman-Container-Network-Auditor/main/podman-network-audit \
+      && chmod +x podman-network-audit.new && mv podman-network-audit.new podman-network-audit
 
     # Optional: move it to a directory in your PATH
     sudo mv podman-network-audit /usr/local/bin/
+
+Use the same commands to update. (Plain `wget URL` saves an update as `podman-network-audit.1` and leaves the old version in place.)
 
 ### Basic Usage
 
@@ -129,7 +129,7 @@ Usage
 | Exit code | Meaning |
 |-----------|---------|
 | `0` | Success |
-| `1` | A named container is not running, Podman failed, or the report could not be written (disk full, closed stdout) |
+| `1` | A named container is not running, Podman failed or timed out, a required tool is missing or failed, or the report could not be written (disk full, closed stdout) |
 | `2` | Unknown option |
 | `3` | Audit incomplete: a container stopped or restarted mid-run, or a socket table could not be read completely (`[?]` rows, or a warning on stderr). Re-run |
 
@@ -141,6 +141,7 @@ When both `1` and `3` apply, the exit code is `1`.
 | `COLUMNS` | Wrap width when output is not a terminal; ignored unless it is a positive integer |
 | `PODMAN` | Podman executable to call (default `podman`) |
 | `PODMAN_AUDIT_PROC` | procfs root to read sockets from (default `/proc`); must exist |
+| `PODMAN_AUDIT_TIMEOUT` | Seconds allowed per podman call (default `30`); a call that takes longer ends the audit with exit code `1` |
 | `PODMAN_AUDIT_BYTE_ORDER` | `little` or `big`; skips byte-order detection |
 
 * * *
@@ -223,7 +224,7 @@ Troubleshooting
 
 ### "podman is connected to a remote service"
 
-*   Podman is talking to a remote service, so the reported PIDs do not exist on this machine. Unset `CONTAINER_HOST` / `CONTAINER_CONNECTION`, or run the script on the container host.
+*   Podman is talking to a remote service (or, with "'podman info' failed", could not say whether it is), so the reported PIDs do not exist on this machine. Unset `CONTAINER_HOST` / `CONTAINER_CONNECTION`, or run the script on the container host.
 
 ### Missing colors
 
