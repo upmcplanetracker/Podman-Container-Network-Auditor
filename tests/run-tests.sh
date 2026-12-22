@@ -7,12 +7,12 @@
 # busybox awk), so IPv6, UDP, pods and access-denied cases are covered
 # without needing real containers or an IPv6-enabled kernel.
 #
-# Usage: tests/run-tests.sh
+# Usage: tests/run-tests.sh [SCRIPT]
 
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd) || exit 1
-SCRIPT="$ROOT/podman-network-audit"
+SCRIPT="${1:-$ROOT/podman-network-audit}"
 # Without a work dir every fixture path below would point at / instead.
 WORK=$(mktemp -d) || exit 1
 if [[ ! -d $WORK ]]; then echo "mktemp -d failed" >&2; exit 1; fi
@@ -99,6 +99,8 @@ sock "$PROC/110/net/tcp" "$ANY4:005A" "$NOPEER4" 0A
 mkdir -p "$PROC/111" "$PROC/112"
 ln -s "$PROC/110/net" "$PROC/111/net" && ln -s "$PROC/110/ns" "$PROC/111/ns"
 ln -s "$PROC/110/net" "$PROC/112/net" && ln -s "$PROC/110/ns" "$PROC/112/ns"
+stat_line 111 1000 >"$PROC/111/stat"
+stat_line 112 1000 >"$PROC/112/stat"
 # 113 host network
 mkproc 113 1013
 # 114 mapped: IPv4 address bound through an AF_INET6 socket
@@ -107,6 +109,7 @@ sock "$PROC/114/net/tcp6" "$MAPPED:1B58" "$NOPEER6" 0A
 # 115 joiner: --network container:<dual>, sorts before "dual"
 mkdir -p "$PROC/115"
 ln -s "$PROC/101/net" "$PROC/115/net" && ln -s "$PROC/101/ns" "$PROC/115/ns"
+stat_line 115 1000 >"$PROC/115/stat"
 # 116 many: six IPv4 listeners on ports 3000-3005, to exercise line wrapping
 mkproc 116 1016
 for hport in 0BB8 0BB9 0BBA 0BBB 0BBC 0BBD; do sock "$PROC/116/net/tcp" "$ANY4:$hport" "$NOPEER4" 0A; done
@@ -155,6 +158,11 @@ sock "$PROC/207/net/tcp" "$ANY4:0016" "$NOPEER4" 0A
 mkproc 208 1208
 rm "$PROC/208/net/udp"
 
+# 209 restarted after inspect, and its old PID already belongs to another
+# process with a listener: podman now reports 9209.
+mkproc 209 1209
+sock "$PROC/209/net/tcp" "$ANY4:270F" "$NOPEER4" 0A
+
 cat >"$WORK/inspect-edge.txt" <<EOF
 e201|stopped|0|bridge|false||
 e202|restarted|202|bridge|false||
@@ -164,8 +172,9 @@ e205|unreadable6|205|bridge|false||
 e206|emptytcp|206|bridge|false||
 e207|healthy|207|bridge|false||
 e208|noudp|208|bridge|false||
+e209|recycled|209|bridge|false||
 EOF
-printf '%s\n' "e202|9202" >"$WORK/pids-now.txt"
+printf '%s\n' "e202|9202" "e209|9209" >"$WORK/pids-now.txt"
 
 # Big-endian /proc encoding: 10.88.0.7:83, fd00::5:8080 and 127.0.0.1:9000.
 PROC_BE="$WORK/proc-be"
@@ -194,10 +203,13 @@ chmod +x "$FLIP_DIR/awk"
 
 # Fake podman. FAKE_INSPECT selects the fixture, FAKE_PS_EXTRA adds `ps`
 # rows that `inspect` does not know (containers that stopped in between),
-# FAKE_REMOTE fakes a remote service, $WORK/pids-now.txt overrides PIDs for
+# FAKE_REMOTE fakes a remote service, FAKE_FAIL names a subcommand that fails,
+# FAKE_HANG one that never answers, FAKE_CUT truncates the last inspect row, $WORK/pids-now.txt overrides PIDs for
 # the PID re-check.
 cat >"$WORK/podman" <<'EOF'
 #!/usr/bin/env bash
+[[ $1 == "${FAKE_HANG:-}" ]] && exec sleep 60
+[[ $1 == "${FAKE_FAIL:-}" ]] && { echo "Error: stub failure" >&2; exit 125; }
 case "$1" in
     info) echo "${FAKE_REMOTE:-false}" ;;
     ps)
@@ -213,8 +225,13 @@ case "$1" in
             if [[ $fmt == '{{.State.Pid}}' ]]; then
                 now=$(grep "^$id|" "$FAKE_PIDS_NOW" 2>/dev/null | cut -d'|' -f2)
                 echo "${now:-$(cut -d'|' -f3 <<<"$line")}"
+            elif [[ $fmt == '{{.ID}}|{{.State.Pid}}|eol' ]]; then
+                now=$(grep "^$id|" "$FAKE_PIDS_NOW" 2>/dev/null | cut -d'|' -f2)
+                echo "$id|${now:-$(cut -d'|' -f3 <<<"$line")}|eol"
+            elif [[ -n ${FAKE_CUT:-} && $id == "${!#}" ]]; then
+                printf '%s' "${line%%|bridge*}"   # ID, name and a (cut off) PID
             else
-                echo "$line"
+                echo "$line|eol"
             fi
         done
         exit "$rc" ;;
@@ -224,6 +241,13 @@ esac
 EOF
 chmod +x "$WORK/podman"
 
+# `sort` shims: one always fails, one fails only for `sort -u`.
+mkdir -p "$WORK/badsort" "$WORK/badsort-u"
+printf '#!/bin/sh\nexit 2\n' >"$WORK/badsort/sort"
+# shellcheck disable=SC2016  # the shim expands these, not this script
+printf '#!/bin/sh\n[ "$1" = -u ] && exit 2\nexec %s "$@"\n' "$(command -v sort)" >"$WORK/badsort-u/sort"
+chmod +x "$WORK/badsort/sort" "$WORK/badsort-u/sort"
+
 # ── Assertions ────────────────────────────────────────────────
 
 OUT=""
@@ -232,6 +256,7 @@ run() {
     OUT=$(PODMAN="$WORK/podman" PODMAN_AUDIT_PROC="${TEST_PROC:-$PROC}" COLUMNS="${TEST_COLUMNS:-200}" \
         FAKE_INSPECT="${TEST_INSPECT:-$WORK/inspect.txt}" FAKE_PIDS_NOW="$WORK/pids-now.txt" \
         FAKE_POD_ID="$POD_ID" FAKE_REMOTE="${FAKE_REMOTE:-}" FAKE_PS_EXTRA="${FAKE_PS_EXTRA:-}" \
+        FAKE_FAIL="${FAKE_FAIL:-}" FAKE_HANG="${FAKE_HANG:-}" FAKE_CUT="${FAKE_CUT:-}" \
         REAL_AWK="$AWK_DIR/awk" PATH="${TEST_PATH_PREFIX:-}$AWK_DIR:$PATH" timeout 30 "$SCRIPT" "$@" 2>&1)
     RC=$?
 }
@@ -317,7 +342,7 @@ run_suite() {
     expect_line '^\[\?\] emptytcp +bridge +\(could not read every socket table' "empty table is a failed read"
     expect_line '^\[\?\] noudp +bridge +\(could not read every socket table' "missing IPv4 table is a failed read"
     expect_line '^\[4\] healthy +bridge +0\.0\.0\.0:22$' "healthy container still audited"
-    expect_line '^Incomplete: +7 ' "incomplete count includes the vanished container"
+    expect_line '^Incomplete: +8 ' "incomplete count includes the vanished container"
     expect_line '^Access Denied: +1$' "hidepid counted as denied"
 
     TEST_INSPECT="$WORK/inspect-edge.txt" run --no-color healthy
@@ -325,6 +350,16 @@ run_suite() {
 
     TEST_INSPECT="$WORK/inspect-edge.txt" run --no-color nope stopped
     expect_rc 1 "missing name (1) takes precedence over incomplete (3)"
+
+    TEST_INSPECT="$WORK/inspect-edge.txt" run --no-color recycled
+    expect_rc 3 "PID reused before the audit started"
+    expect_line '^\[\?\] recycled +bridge +\(stopped or restarted' "recycled PID flagged"
+    expect_no_line ':9999' "another process's sockets are never shown"
+
+    # The last row of the inspect output is cut off after the PID.
+    FAKE_CUT=1 TEST_INSPECT="$WORK/inspect-edge.txt" run --no-color
+    expect_rc 3 "truncated inspect row"
+    expect_line 'container recycled stopped before' "truncated row reported, not parsed"
 
     # Control: unchanged start time is a normal audit.
     stat_line 401 1000 >"$PROC_FLIP/401/stat"
@@ -346,6 +381,26 @@ run_suite() {
     FAKE_REMOTE=true run --no-color
     expect_rc 1 "remote podman refused"
     expect_line 'remote service' "remote podman explained"
+
+    FAKE_FAIL=info run --no-color
+    expect_rc 1 "podman info failure stops the audit (local or remote is unknown)"
+    FAKE_FAIL="ps" run --no-color
+    expect_rc 1 "podman ps failure"
+    for cmd in info ps container; do
+        FAKE_HANG=$cmd PODMAN_AUDIT_TIMEOUT=1 run --no-color
+        expect_rc 1 "hung podman $cmd times out"
+        expect_line 'did not answer within 1s' "hung podman $cmd explained"
+    done
+    PODMAN_AUDIT_TIMEOUT=0 run --no-color
+    expect_rc 1 "timeout 0 rejected"
+
+    # sort failing (full /tmp, OOM kill) must not look like an empty result.
+    TEST_PATH_PREFIX="$WORK/badsort:" run --no-color
+    expect_rc 1 "failed sort of the container list"
+    expect_no_line '=== Summary' "no empty report"
+    TEST_PATH_PREFIX="$WORK/badsort-u:" run --no-color v4only
+    expect_rc 3 "failed sort of the sockets"
+    expect_no_line 'No listeners' "failed sort is not 'no listeners'"
 
     TEST_PROC="$WORK/no-such-proc" run --no-color
     expect_rc 1 "missing PODMAN_AUDIT_PROC is an error, not all-denied"

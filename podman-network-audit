@@ -10,13 +10,14 @@
 # It refuses to run against a remote Podman service, whose container PIDs do
 # not exist on this host.
 #
-# Requirements: bash >= 4, podman >= 5, od (coreutils or busybox) and any
-# POSIX awk (mawk, gawk, busybox awk). Little- and big-endian hosts are both
+# Requirements: bash >= 4, podman >= 5, od, sort and timeout (coreutils or
+# busybox) and any POSIX awk (mawk, gawk, busybox awk). Little- and big-endian hosts are both
 # supported; the byte order is detected at startup.
 #
 # Environment overrides (mainly for testing):
 #   PODMAN                   podman executable to call          (default: podman)
 #   PODMAN_AUDIT_PROC        procfs root to read sockets from   (default: /proc)
+#   PODMAN_AUDIT_TIMEOUT     seconds allowed per podman call        (default: 30)
 #   PODMAN_AUDIT_BYTE_ORDER  "little" or "big"; skips detection (default: detect)
 #   NO_COLOR                 disable colors when set to anything (https://no-color.org)
 #
@@ -29,9 +30,10 @@ set -uo pipefail
 # Byte-wise sorting and matching, independent of the caller's locale.
 export LC_ALL=C
 
-readonly VERSION="1.3.1"
+readonly VERSION="1.3.2"
 readonly PODMAN="${PODMAN:-podman}"
 readonly PROC="${PODMAN_AUDIT_PROC:-/proc}"
+readonly PODMAN_TIMEOUT="${PODMAN_AUDIT_TIMEOUT:-30}"
 
 # Socket states as they appear in column 4 of /proc/net/{tcp,udp}*.
 # Unconnected UDP sockets (i.e. UDP "listeners") show up as TCP_CLOSE (07).
@@ -40,8 +42,10 @@ readonly STATE_UDP_UNCONN="07"
 
 # One `podman container inspect` call returns everything we need, one line per
 # container. Container names cannot contain '|', so it is a safe separator.
+# The trailing marker tells a complete row from one cut off mid-write, whose
+# truncated PID could belong to an unrelated process.
 # shellcheck disable=SC2016  # Go template, not shell expansion
-readonly INSPECT_FORMAT='{{.ID}}|{{.Name}}|{{.State.Pid}}|{{.HostConfig.NetworkMode}}|{{.IsInfra}}|{{.Pod}}|{{range $p, $c := .NetworkSettings.Ports}}{{range $c}}{{$p}}={{.HostPort}},{{end}}{{end}}'
+readonly INSPECT_FORMAT='{{.ID}}|{{.Name}}|{{.State.Pid}}|{{.HostConfig.NetworkMode}}|{{.IsInfra}}|{{.Pod}}|{{range $p, $c := .NetworkSettings.Ports}}{{range $c}}{{$p}}={{.HostPort}},{{end}}{{end}}|eol'
 
 # ── Usage ─────────────────────────────────────────────────────
 
@@ -115,6 +119,33 @@ done
 # ── Environment checks ────────────────────────────────────────
 
 [[ -d $PROC ]] || die "procfs root '$PROC' is not a directory (check PODMAN_AUDIT_PROC)"
+
+for tool in awk sort timeout; do
+    command -v "$tool" >/dev/null 2>&1 || die "$tool not found in PATH"
+done
+
+# An invalid value would make `timeout` reject every call, and 0 disables it.
+[[ $PODMAN_TIMEOUT =~ ^[1-9][0-9]*$ ]] ||
+    die "PODMAN_AUDIT_TIMEOUT must be a positive whole number of seconds, not '$PODMAN_TIMEOUT'"
+
+# GNU timeout needs --foreground to keep Ctrl-C working; busybox has no such
+# option and does not need it.
+TIMEOUT_CMD=(timeout --foreground -k 5 "$PODMAN_TIMEOUT")
+timeout --foreground -k 5 5 true 2>/dev/null || TIMEOUT_CMD=(timeout "$PODMAN_TIMEOUT")
+
+# pm ARG... — run podman with a time limit, so a wedged storage or container
+# lock cannot hang the audit.
+pm() {
+    "${TIMEOUT_CMD[@]}" "$PODMAN" "$@" </dev/null
+}
+
+# die_if_timeout STATUS — a timed-out call is a podman problem, not a
+# container that stopped. (143: busybox timeout; 137: killed after -k.)
+die_if_timeout() {
+    case $1 in
+        124 | 137 | 143) die "podman did not answer within ${PODMAN_TIMEOUT}s (see PODMAN_AUDIT_TIMEOUT)" ;;
+    esac
+}
 
 # detect_byte_order — set REPLY to "little" or "big" from how this host lays
 # out a 16-bit integer, or to "" if od is unavailable.
@@ -293,7 +324,7 @@ proc_start_time() {
 # of container ID (i.e. it has not stopped or restarted).
 pid_unchanged() {
     local now
-    now=$("$PODMAN" container inspect --format '{{.State.Pid}}' "$1" 2>/dev/null) || return 1
+    now=$(pm container inspect --format '{{.State.Pid}}' "$1" 2>/dev/null) || return 1
     [[ $now == "$2" ]]
 }
 
@@ -390,6 +421,9 @@ audit_container() {
         *) AUDIT_STATUS=unreadable; return ;;
     esac
 
+    # Sorting in a checked step: a failed sort must not look like "no listeners".
+    sockets=$(printf '%s\n' "$sockets" | sort -u) || { AUDIT_STATUS=unreadable; return; }
+
     parse_port_map "$2"
 
     local reach4=false reach6=false loopback=false
@@ -418,7 +452,7 @@ audit_container() {
         # Zero-padded port first so a plain sort orders by port number.
         printf -v text '%05d %s %s %s' "$port" "$proto" "$ADDR_SCOPE" "$text"
         rows+=("$text")
-    done < <(sort -u <<<"$sockets")
+    done < <(printf '%s\n' "$sockets")
 
     if $reach4 && $reach6; then
         AUDIT_STATUS=dual
@@ -433,7 +467,8 @@ audit_container() {
     fi
 
     ((${#rows[@]})) || return 0
-    local scope label
+    local scope label sorted
+    sorted=$(printf '%s\n' "${rows[@]}" | sort) || { AUDIT_STATUS=unreadable; return; }
     while read -r _ _ scope label; do
         LABELS_PLAIN+=("$label")
         if [[ $scope == lo ]]; then
@@ -441,7 +476,7 @@ audit_container() {
         else
             LABELS_COLOR+=("$label")
         fi
-    done < <(printf '%s\n' "${rows[@]}" | sort)
+    done < <(printf '%s\n' "$sorted")
 }
 
 # set_label TEXT — make TEXT the only (uncolored) label of the current row.
@@ -477,19 +512,30 @@ command -v "$PODMAN" >/dev/null 2>&1 || die "podman not found (set PODMAN=/path/
 
 # With a remote service (CONTAINER_HOST, CONTAINER_CONNECTION, --remote,
 # podman-remote) the PIDs podman reports belong to another machine, and
-# reading them from the local /proc would audit unrelated processes.
-remote=$("$PODMAN" info --format '{{.Host.ServiceIsRemote}}' 2>/dev/null) || remote=""
+# reading them from the local /proc would audit unrelated processes. If podman
+# cannot say, stop rather than assume it is local.
+remote=$(pm info --format '{{.Host.ServiceIsRemote}}')
+rc=$?
+die_if_timeout "$rc"
+((rc == 0)) || die "'podman info' failed, so it is unknown whether podman is local or remote"
 [[ $remote == true ]] &&
     die "podman is connected to a remote service; run this script on the host that runs the containers"
+[[ $remote == false ]] || die "unexpected 'podman info' output: '$remote'"
 
-ps_out=$("$PODMAN" ps --no-trunc --format '{{.ID}}|{{.Names}}') || die "'podman ps' failed"
+# Command output is read back through printf, not here-strings: bash spools
+# large here-strings to a temp file, and when that fails (full /tmp) the loop
+# silently reads nothing.
+ps_out=$(pm ps --no-trunc --format '{{.ID}}|{{.Names}}')
+rc=$?
+die_if_timeout "$rc"
+((rc == 0)) || die "'podman ps' failed"
 ps_ids=()
 declare -A PS_NAME=()
 while IFS='|' read -r id name; do
     [[ -n $id ]] || continue
     ps_ids+=("$id")
     PS_NAME[$id]=$name
-done <<<"$ps_out"
+done < <(printf '%s\n' "$ps_out")
 if ((${#ps_ids[@]} == 0)); then
     echo "No running containers found." >&2
     ((${#TARGETS[@]} == 0)) || exit 1
@@ -498,9 +544,10 @@ fi
 
 # A container can exit between `ps` and `inspect`; podman then prints the
 # others and returns non-zero. Those containers are reported below.
-inspect_out=$("$PODMAN" container inspect --format "$INSPECT_FORMAT" "${ps_ids[@]}" 2>/dev/null)
+inspect_out=$(pm container inspect --format "$INSPECT_FORMAT" "${ps_ids[@]}" 2>/dev/null)
+die_if_timeout "$?"
 if [[ -z $inspect_out ]]; then
-    inspect_err=$("$PODMAN" container inspect --format "$INSPECT_FORMAT" "${ps_ids[@]}" 2>&1 >/dev/null)
+    inspect_err=$(pm container inspect --format "$INSPECT_FORMAT" "${ps_ids[@]}" 2>&1 >/dev/null)
     die "'podman container inspect' returned no data${inspect_err:+: $inspect_err}"
 fi
 
@@ -508,16 +555,16 @@ fi
 declare -A POD_NAMES=()
 while IFS='|' read -r pod_id pod_name; do
     [[ -n $pod_id ]] && POD_NAMES[$pod_id]=$pod_name
-done < <("$PODMAN" pod ps --no-trunc --format '{{.ID}}|{{.Name}}' 2>/dev/null)
+done < <(pm pod ps --no-trunc --format '{{.ID}}|{{.Name}}' 2>/dev/null)
 
 declare -A ID_TO_NAME=()
 c_id=() c_name=() c_pid=() c_mode=() c_infra=() c_pod=() c_ports=()
-while IFS='|' read -r id name pid mode infra pod ports; do
-    [[ -n $id && -n $name ]] || continue
+while IFS='|' read -r id name pid mode infra pod ports eol; do
+    [[ -n $id && -n $name && $eol == eol ]] || continue
     ID_TO_NAME[$id]=$name
     c_id+=("$id") c_name+=("$name") c_pid+=("$pid") c_mode+=("$mode")
     c_infra+=("$infra") c_pod+=("$pod") c_ports+=("$ports")
-done <<<"$inspect_out"
+done < <(printf '%s\n' "$inspect_out")
 
 exit_code=0
 incomplete_count=0
@@ -561,18 +608,53 @@ if ((${#selected[@]} == 0)); then
     exit "$exit_code"
 fi
 
-# Sort by name, dropping duplicates (same name given twice).
-mapfile -t selected < <(
-    for i in "${selected[@]}"; do printf '%s\t%s\n' "${c_name[i]}" "$i"; done |
-        sort -u -t $'\t' -k1,1 | cut -f2
-)
+# Drop duplicates (same name given twice), then sort by name.
+declare -A seen=()
+unsorted=()
+for i in "${selected[@]}"; do
+    [[ -n ${seen[$i]+set} ]] && continue
+    seen[$i]=1
+    unsorted+=("${c_name[i]}"$'\t'"$i")
+done
+sorted=$(printf '%s\n' "${unsorted[@]}" | sort) || die "sorting the container list failed"
+selected=()
+while IFS=$'\t' read -r _ i; do
+    selected+=("$i")
+done < <(printf '%s\n' "$sorted")
+((${#selected[@]} == ${#unsorted[@]})) || die "sorting the container list lost entries"
+
+# Record each PID's start time, then have podman confirm the PIDs. A container
+# that restarted (or whose PID was reused) since `inspect` is caught here; one
+# that does so later no longer matches its recorded start time.
+c_pid_ok=() c_start=() c_confirmed=()
+confirm_ids=()
+for i in "${selected[@]}"; do
+    c_pid_ok[i]=false c_start[i]="" c_confirmed[i]=false
+    # PID 0 (or anything non-numeric) means the container stopped between
+    # `ps` and `inspect`; it is reported as incomplete, never read from /proc.
+    if [[ ${c_pid[i]} =~ ^[1-9][0-9]*$ ]]; then
+        c_pid_ok[i]=true
+        proc_start_time "${c_pid[i]}" && c_start[i]=$REPLY
+        confirm_ids+=("${c_id[i]}")
+    fi
+done
+declare -A PID_NOW=()
+if ((${#confirm_ids[@]})); then
+    confirm_out=$(pm container inspect --format '{{.ID}}|{{.State.Pid}}|eol' "${confirm_ids[@]}" 2>/dev/null)
+    die_if_timeout "$?"
+    while IFS='|' read -r id pid eol; do
+        [[ -n $id && $eol == eol ]] && PID_NOW[$id]=$pid
+    done < <(printf '%s\n' "$confirm_out")
+fi
+for i in "${selected[@]}"; do
+    [[ ${PID_NOW[${c_id[i]}]:-} == "${c_pid[i]}" ]] && c_confirmed[i]=true
+done
 
 HOST_NETNS=$(readlink /proc/self/ns/net 2>/dev/null || true)
 
-# Per selected container: display mode, network namespace, host-net flag,
-# PID validity and the process start time used to detect restarts.
+# Per selected container: display mode, network namespace and host-net flag.
 declare -A REP_FOR_NS=()
-c_display_mode=() c_ns=() c_is_host=() c_pid_ok=() c_start=()
+c_display_mode=() c_ns=() c_is_host=()
 name_width=9 mode_width=7
 for i in "${selected[@]}"; do
     mode=${c_mode[i]}
@@ -586,13 +668,10 @@ for i in "${selected[@]}"; do
         display=$mode
     fi
     c_display_mode[i]=$display
-    c_ns[i]="" c_is_host[i]=false c_start[i]=""
+    c_ns[i]="" c_is_host[i]=false
 
-    # PID 0 (or anything non-numeric) means the container stopped between
-    # `ps` and `inspect`; it is reported as incomplete, never read from /proc.
-    if [[ ${c_pid[i]} =~ ^[1-9][0-9]*$ ]]; then
-        c_pid_ok[i]=true
-        proc_start_time "${c_pid[i]}" && c_start[i]=$REPLY
+    # Only a confirmed PID may represent a namespace for other containers.
+    if ${c_pid_ok[i]} && ${c_confirmed[i]}; then
         ns=$(readlink "$PROC/${c_pid[i]}/ns/net" 2>/dev/null) || ns="pid:${c_pid[i]}"
         c_ns[i]=$ns
         if [[ $mode == host ]] || [[ -n $HOST_NETNS && $ns == "$HOST_NETNS" ]]; then
@@ -605,8 +684,6 @@ for i in "${selected[@]}"; do
                 REP_FOR_NS[$ns]=$i
             fi
         fi
-    else
-        c_pid_ok[i]=false
     fi
 
     ((${#c_name[i]} > name_width)) && name_width=${#c_name[i]}
@@ -643,6 +720,8 @@ for i in "${selected[@]}"; do
 
     if ! ${c_pid_ok[i]}; then
         AUDIT_STATUS=stopped
+    elif ! ${c_confirmed[i]}; then
+        AUDIT_STATUS=restarted
     elif ${c_is_host[i]}; then
         AUDIT_STATUS=host
     elif [[ ${REP_FOR_NS[${c_ns[i]}]} != "$i" ]]; then
@@ -652,7 +731,11 @@ for i in "${selected[@]}"; do
 
         # The PID must still be the same process after its tables were read;
         # otherwise the container restarted (or the PID was reused) mid-read.
-        if [[ $AUDIT_STATUS != missing && -n ${c_start[i]} ]]; then
+        # Tables that were read without a recorded start time belong to a
+        # process that was not there when podman confirmed the PID.
+        if [[ -z ${c_start[i]} ]]; then
+            [[ $AUDIT_STATUS == missing || $AUDIT_STATUS == denied ]] || AUDIT_STATUS=restarted
+        elif [[ $AUDIT_STATUS != missing ]]; then
             if ! proc_start_time "$pid" || [[ $REPLY != "${c_start[i]}" ]]; then
                 AUDIT_STATUS=restarted
             fi
