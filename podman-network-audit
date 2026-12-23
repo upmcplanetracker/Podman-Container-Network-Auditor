@@ -23,14 +23,15 @@
 #
 # Exit status: 0 success, 1 named container not running / podman or output
 # failure, 2 usage error, 3 audit incomplete (a container stopped or restarted
-# mid-run, or a socket table could not be read completely; re-run).
+# mid-run, or a socket table could not be read completely; re-run), 4 a
+# container could not be audited for lack of permission.
 
 set -uo pipefail
 
 # Byte-wise sorting and matching, independent of the caller's locale.
 export LC_ALL=C
 
-readonly VERSION="1.3.2"
+readonly VERSION="1.4.0"
 readonly PODMAN="${PODMAN:-podman}"
 readonly PROC="${PODMAN_AUDIT_PROC:-/proc}"
 readonly PODMAN_TIMEOUT="${PODMAN_AUDIT_TIMEOUT:-30}"
@@ -84,6 +85,8 @@ Exit status:
   1  a named container is not running, or podman or writing the output failed
   2  unknown option
   3  the audit is incomplete (see [?]); re-run
+  4  at least one container could not be audited (see [!]); re-running as the
+     same user will not help
 EOF
 }
 
@@ -822,4 +825,6 @@ if ! printf '%s' "$OUTPUT"; then
 fi
 
 ((exit_code == 0 && incomplete_count > 0)) && exit_code=3
+# An unaudited container must not look like a clean audit to cron or a script.
+((exit_code == 0 && denied_count > 0)) && exit_code=4
 exit "$exit_code"

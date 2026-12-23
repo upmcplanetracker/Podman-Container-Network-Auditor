@@ -274,7 +274,7 @@ expect_rc() {
 
 run_suite() {
     run --no-color
-    expect_rc 0 "full run"
+    expect_rc 4 "full run: a container that could not be audited is not a clean run"
     expect_line '^\[D\] dual +bridge +0\.0\.0\.0:80->8080 \[::\]:80->8080$' "explicit dual-stack"
     expect_line '^\[D\] v6wild +pasta +\[::\]:4533->4533$' "[::] alone counts as dual-stack"
     expect_line '^\[6\] v6only +bridge +\[fd00::5\]:8080$' "specific IPv6 address decoded"
