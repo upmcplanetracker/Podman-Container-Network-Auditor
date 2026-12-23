@@ -132,8 +132,9 @@ Use the same commands to update. (Plain `wget URL` saves an update as `podman-ne
 | `1` | A named container is not running, Podman failed or timed out, a required tool is missing or failed, or the report could not be written (disk full, closed stdout) |
 | `2` | Unknown option |
 | `3` | Audit incomplete: a container stopped or restarted mid-run, or a socket table could not be read completely (`[?]` rows, or a warning on stderr). Re-run |
+| `4` | At least one container could not be audited: access denied (`[!]` rows). Re-running as the same user will not help |
 
-When both `1` and `3` apply, the exit code is `1`.
+When several apply, `1` wins over `3`, and `3` over `4`.
 
 | Environment variable | Effect |
 |----------------------|--------|
@@ -214,7 +215,7 @@ Troubleshooting
 
 *   Names must match exactly (no wildcards or regular expressions). Check `podman ps --format '{{.Names}}'`.
 
-### `[!]` Access denied
+### `[!]` Access denied / exit code 4
 
 *   The container's `/proc/<pid>/net` tables could not be read. This can happen when `/proc` is mounted with `hidepid` (the PID is then invisible, and Podman confirms the container is still running), or when auditing another user's rootless containers. Run the script as the user that owns the containers, or with `sudo` for rootful ones.
 
